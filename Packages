@@ -1,0 +1,12 @@
+Package: dev.kr4721.flickie-webclip
+Name: flickie iOS6 WebClip
+Version: 1.0
+Architecture: iphoneos-arm
+Maintainer: たちつてと <kr4721-dev@users.noreply.github.com>
+Author: たちつてと
+Section: Utilities
+Description: Adds a "flickie iOS6" shortcut to your home screen. Opens the flickie iOS 6 experiment page (https://smbr.lovable.app/ios6.html) in Safari when tapped.
+Filename: debs/dev.kr4721.flickie-webclip_1.0_iphoneos-arm.deb
+Size: 2458
+MD5sum: 57ea734a80b5ce99e6b78e76ecff7623
+SHA256: 3501b1e6adf5ad4772a29e4449f70c1b4e33761507d1c78874c9b6161f8a4848

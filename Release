@@ -1,0 +1,7 @@
+Origin: kr4721-dev
+Label: たちつてと
+Suite: stable
+Codename: ios
+Architectures: iphoneos-arm
+Components: main
+Description: たちつてと's personal Cydia repository
