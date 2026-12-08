@@ -1,0 +1,1142 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>gumiterminal</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #000; }
+  body { font-family: monospace; color: #33ff66; font-size: 15px; }
+  #screen { padding: 8px 8px 70px 8px; white-space: pre-wrap; word-wrap: break-word; }
+  #screen .cmd { color: #ffffff; }
+  #screen .err { color: #ff6666; }
+  #inputbar { position: fixed; left: 0; right: 0; bottom: 0; background: #0a0a0a; border-top: 1px solid #333; padding: 6px 8px; }
+  #prompt { color: #33ff66; }
+  #cmd { background: #000; color: #ffffff; border: 1px solid #333; font-family: monospace; font-size: 16px; width: 58%; padding: 4px; }
+  #filearea { padding: 8px 8px 70px 8px; display: none; }
+  #filehint { color: #ffff88; margin-bottom: 6px; white-space: pre-wrap; }
+  #filetext { width: 96%; background: #001100; color: #33ff66; font-family: monospace; font-size: 16px; border: 1px solid #333; }
+  button { background: #1d2333; color: #f5c542; border: 1px solid #555; padding: 8px 14px; font-size: 15px; font-family: monospace; }
+</style>
+</head>
+<body>
+<div id="screen"></div>
+<div id="filearea">
+  <div id="filehint"></div>
+  <textarea id="filetext" rows="10" autocapitalize="off" autocomplete="off"></textarea>
+  <p><button id="filesave" type="button">保存して閉じる</button></p>
+</div>
+<div id="inputbar"><span id="prompt">gumi:/$ </span><input id="cmd" type="text" autocapitalize="off" autocomplete="off" autocorrect="off"></div>
+<script type="text/javascript">
+(function () {
+
+/* ================= ユーティリティ ================= */
+function trimStr(s) { return s.replace(/^\s+|\s+$/g, ''); }
+function startsWith(s, p) { return s.substring(0, p.length) === p; }
+function endsWith(s, p) { return p.length === 0 || s.substring(s.length - p.length) === p; }
+function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+
+/* ================= 仮想ファイルシステム ================= */
+var FS_KEY = 'gumiterminal_fs_v1';
+var fsRoot = null;
+var cwd = []; /* 現在のディレクトリ（名前の配列、[] = / ） */
+
+function fsDefault() {
+  return { type: 'dir', children: {
+    'readme.txt': { type: 'file', content: 'gumiterminal へようこそ!\nhelp でコマンド一覧が見られます。\nimport Gpy で Python、import Glang で自作言語 Glang が使えます。\nNew.File=ファイル名 でファイルを作れます。\n' },
+    'hello.py': { type: 'file', content: '# Gpy のサンプル\nprint("Hello from Gpy!")\nfor i in range(3):\n    print("count", i)\n' },
+    'hello.glang': { type: 'file', content: '#これはコメントなので影響しません#\nprint"gomihello"\n' }
+  } };
+}
+function fsLoad() {
+  try {
+    var raw = localStorage.getItem(FS_KEY);
+    if (raw) {
+      var parsed = JSON.parse(raw);
+      if (parsed && parsed.type === 'dir' && parsed.children) { fsRoot = parsed; return; }
+    }
+  } catch (e) { }
+  fsRoot = fsDefault();
+}
+function fsSave() {
+  try { localStorage.setItem(FS_KEY, JSON.stringify(fsRoot)); } catch (e) { }
+}
+function fsResolve(path) {
+  var comps, i;
+  if (path === null || path === '') { return cwd.slice(0); }
+  if (path.charAt(0) === '/') { comps = []; }
+  else if (path.charAt(0) === '~') {
+    comps = [];
+    path = path.substring(1);
+    if (path.charAt(0) === '/') { path = path.substring(1); }
+  } else { comps = cwd.slice(0); }
+  if (path) {
+    var parts = path.split('/');
+    for (i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (p === '' || p === '.') { continue; }
+      if (p === '..') { if (comps.length > 0) { comps.pop(); } }
+      else { comps.push(p); }
+    }
+  }
+  return comps;
+}
+function fsNode(comps) {
+  var node = fsRoot, i;
+  for (i = 0; i < comps.length; i++) {
+    if (!node || node.type !== 'dir') { return null; }
+    node = node.children[comps[i]];
+    if (!node) { return null; }
+  }
+  return node;
+}
+function fsParent(comps) {
+  if (comps.length === 0) { return null; }
+  return fsNode(comps.slice(0, comps.length - 1));
+}
+function pathStr(comps) { return '/' + comps.join('/'); }
+
+/* シェル用の引数分割（クォート対応） */
+function shellSplit(line) {
+  var args = [], cur = '', inS = null, has = false, i, c;
+  for (i = 0; i < line.length; i++) {
+    c = line.charAt(i);
+    if (inS) {
+      if (c === inS) { inS = null; } else { cur += c; }
+    } else if (c === '"' || c === "'") { inS = c; has = true; }
+    else if (c === ' ' || c === '\t') {
+      if (cur !== '' || has) { args.push(cur); cur = ''; has = false; }
+    } else { cur += c; }
+  }
+  if (cur !== '' || has) { args.push(cur); }
+  return args;
+}
+
+/* ================= Gpy（Python サブセット） ================= */
+function gpyTypeName(v) {
+  if (v === null) { return 'NoneType'; }
+  if (typeof v === 'number') { return (v % 1 === 0) ? 'int' : 'float'; }
+  if (typeof v === 'string') { return 'str'; }
+  if (typeof v === 'boolean') { return 'bool'; }
+  if (v instanceof Array) { return 'list'; }
+  return typeof v;
+}
+function gpyNumStr(v) {
+  if (v !== v) { return 'nan'; }
+  if (v === Infinity) { return 'inf'; }
+  if (v === -Infinity) { return '-inf'; }
+  if (Math.floor(v) === v && Math.abs(v) < 1e16) { return String(v); }
+  return String(parseFloat(v.toPrecision(12)));
+}
+function gpyStr(v) {
+  if (v === null) { return 'None'; }
+  if (v === true) { return 'True'; }
+  if (v === false) { return 'False'; }
+  if (typeof v === 'number') { return gpyNumStr(v); }
+  if (typeof v === 'string') { return v; }
+  if (v instanceof Array) {
+    var parts = [], i;
+    for (i = 0; i < v.length; i++) { parts.push(gpyRepr(v[i])); }
+    return '[' + parts.join(', ') + ']';
+  }
+  return String(v);
+}
+function gpyRepr(v) {
+  if (typeof v === 'string') { return "'" + v + "'"; }
+  return gpyStr(v);
+}
+function gpyTruthy(v) {
+  if (v === null || v === false) { return false; }
+  if (v === 0 || v === '') { return false; }
+  if (v instanceof Array && v.length === 0) { return false; }
+  return true;
+}
+function gpyEq(l, r) {
+  if (l === null || r === null) { return l === r; }
+  if (typeof l !== typeof r) { return false; }
+  return l === r;
+}
+
+function gpyTokenize(s) {
+  var toks = [], i = 0, n = s.length;
+  while (i < n) {
+    var c = s.charAt(i);
+    if (c === ' ' || c === '\t') { i++; continue; }
+    if ((c >= '0' && c <= '9') || (c === '.' && i + 1 < n && s.charAt(i + 1) >= '0' && s.charAt(i + 1) <= '9')) {
+      var j = i, dot = false;
+      while (j < n) {
+        var d = s.charAt(j);
+        if (d >= '0' && d <= '9') { j++; }
+        else if (d === '.' && !dot) { dot = true; j++; }
+        else { break; }
+      }
+      toks.push({ t: 'num', v: parseFloat(s.substring(i, j)) });
+      i = j; continue;
+    }
+    if (c === '"' || c === "'") {
+      var q = c; i++;
+      var out = '';
+      while (i < n && s.charAt(i) !== q) {
+        var ch = s.charAt(i);
+        if (ch === '\\' && i + 1 < n) {
+          var e = s.charAt(i + 1);
+          if (e === 'n') { out += '\n'; }
+          else if (e === 't') { out += '\t'; }
+          else if (e === 'r') { out += '\r'; }
+          else if (e === '\\') { out += '\\'; }
+          else if (e === "'") { out += "'"; }
+          else if (e === '"') { out += '"'; }
+          else { out += e; }
+          i += 2;
+        } else { out += ch; i++; }
+      }
+      if (i >= n) { throw { gpyError: 'SyntaxError: 文字列が閉じていません' }; }
+      i++;
+      toks.push({ t: 'str', v: out });
+      continue;
+    }
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_') {
+      var k = i;
+      while (k < n) {
+        var w = s.charAt(k);
+        if ((w >= 'a' && w <= 'z') || (w >= 'A' && w <= 'Z') || (w >= '0' && w <= '9') || w === '_') { k++; }
+        else { break; }
+      }
+      toks.push({ t: 'name', v: s.substring(i, k) });
+      i = k; continue;
+    }
+    var two = s.substring(i, i + 2);
+    if (two === '**' || two === '//' || two === '==' || two === '!=' || two === '<=' || two === '>=') {
+      toks.push({ t: 'op', v: two }); i += 2; continue;
+    }
+    if ('+-*/%<>=(),[]'.indexOf(c) >= 0) { toks.push({ t: 'op', v: c }); i++; continue; }
+    throw { gpyError: 'SyntaxError: 使えない文字です: ' + c };
+  }
+  toks.push({ t: 'end', v: '' });
+  return toks;
+}
+
+function gpyExprParser(toks) {
+  var pos = 0;
+  function peek() { return toks[pos]; }
+  function next() { return toks[pos++]; }
+  function expectOp(v) {
+    var t = next();
+    if (t.t !== 'op' || t.v !== v) { throw { gpyError: 'SyntaxError: "' + v + '" が必要です' }; }
+  }
+  function parseExpr() { return parseOr(); }
+  function parseOr() {
+    var l = parseAnd();
+    while (peek().t === 'name' && peek().v === 'or') { next(); l = { k: 'or', l: l, r: parseAnd() }; }
+    return l;
+  }
+  function parseAnd() {
+    var l = parseNot();
+    while (peek().t === 'name' && peek().v === 'and') { next(); l = { k: 'and', l: l, r: parseNot() }; }
+    return l;
+  }
+  function parseNot() {
+    if (peek().t === 'name' && peek().v === 'not') { next(); return { k: 'not', e: parseNot() }; }
+    return parseCmp();
+  }
+  function parseCmp() {
+    var l = parseAdd(), t = peek();
+    if (t.t === 'op' && (t.v === '==' || t.v === '!=' || t.v === '<' || t.v === '<=' || t.v === '>' || t.v === '>=')) {
+      next();
+      return { k: 'cmp', op: t.v, l: l, r: parseAdd() };
+    }
+    return l;
+  }
+  function parseAdd() {
+    var l = parseMul();
+    while (peek().t === 'op' && (peek().v === '+' || peek().v === '-')) {
+      var op = next().v;
+      l = { k: 'bin', op: op, l: l, r: parseMul() };
+    }
+    return l;
+  }
+  function parseMul() {
+    var l = parseUnary();
+    while (peek().t === 'op' && (peek().v === '*' || peek().v === '/' || peek().v === '//' || peek().v === '%')) {
+      var op = next().v;
+      l = { k: 'bin', op: op, l: l, r: parseUnary() };
+    }
+    return l;
+  }
+  function parseUnary() {
+    var t = peek();
+    if (t.t === 'op' && t.v === '-') { next(); return { k: 'neg', e: parseUnary() }; }
+    if (t.t === 'op' && t.v === '+') { next(); return parseUnary(); }
+    return parsePower();
+  }
+  function parsePower() {
+    var base = parsePostfix(), t = peek();
+    if (t.t === 'op' && t.v === '**') { next(); return { k: 'bin', op: '**', l: base, r: parseUnary() }; }
+    return base;
+  }
+  function parsePostfix() {
+    var node = parseAtom();
+    while (peek().t === 'op' && peek().v === '[') {
+      next();
+      var idx = parseExpr();
+      expectOp(']');
+      node = { k: 'index', obj: node, idx: idx };
+    }
+    return node;
+  }
+  function parseAtom() {
+    var t = next();
+    if (t.t === 'num') { return { k: 'lit', v: t.v }; }
+    if (t.t === 'str') { return { k: 'lit', v: t.v }; }
+    if (t.t === 'name') {
+      if (t.v === 'True') { return { k: 'lit', v: true }; }
+      if (t.v === 'False') { return { k: 'lit', v: false }; }
+      if (t.v === 'None') { return { k: 'lit', v: null }; }
+      if (peek().t === 'op' && peek().v === '(') {
+        next();
+        var args = [];
+        if (!(peek().t === 'op' && peek().v === ')')) {
+          args.push(parseExpr());
+          while (peek().t === 'op' && peek().v === ',') { next(); args.push(parseExpr()); }
+        }
+        expectOp(')');
+        return { k: 'call', name: t.v, args: args };
+      }
+      return { k: 'name', v: t.v };
+    }
+    if (t.t === 'op' && t.v === '(') {
+      var e = parseExpr();
+      expectOp(')');
+      return e;
+    }
+    throw { gpyError: 'SyntaxError: 式がおかしいです' };
+  }
+  var result = parseExpr();
+  if (peek().t !== 'end') { throw { gpyError: 'SyntaxError: 式の後ろに余分なものがあります' }; }
+  return result;
+}
+function gpyParseExprStr(s) { return gpyExprParser(gpyTokenize(s)); }
+
+/* 行の前処理：コメント除去＋インデント計測 */
+function gpyPrepareLines(src) {
+  var raw = src.split('\n'), lines = [], i;
+  for (i = 0; i < raw.length; i++) {
+    var line = raw[i].replace(/\t/g, '    ');
+    var inS = null, cut = line.length, j;
+    for (j = 0; j < line.length; j++) {
+      var c = line.charAt(j);
+      if (inS) {
+        if (c === '\\') { j++; }
+        else if (c === inS) { inS = null; }
+      } else if (c === '"' || c === "'") { inS = c; }
+      else if (c === '#') { cut = j; break; }
+    }
+    line = line.substring(0, cut);
+    var indent = 0;
+    while (indent < line.length && line.charAt(indent) === ' ') { indent++; }
+    var text = trimStr(line);
+    if (text === '') { continue; }
+    lines.push({ indent: indent, text: text });
+  }
+  return lines;
+}
+/* 複合文ヘッダの「:」を探す（文字列・括弧内は無視） */
+function gpyHeaderColon(text, from) {
+  var depth = 0, inS = null, i, c;
+  for (i = from; i < text.length; i++) {
+    c = text.charAt(i);
+    if (inS) {
+      if (c === '\\') { i++; }
+      else if (c === inS) { inS = null; }
+      continue;
+    }
+    if (c === '"' || c === "'") { inS = c; continue; }
+    if (c === '(' || c === '[') { depth++; continue; }
+    if (c === ')' || c === ']') { depth--; continue; }
+    if (c === ':' && depth === 0) { return i; }
+  }
+  return -1;
+}
+function gpyParse(src) {
+  var lines = gpyPrepareLines(src);
+  var r = gpyParseBlock(lines, 0, -1);
+  if (r.next < lines.length) { throw { gpyError: 'IndentationError: インデントがおかしいです: ' + lines[r.next].text }; }
+  return r.stmts;
+}
+function gpyParseBlock(lines, start, parentIndent) {
+  var stmts = [], i = start, myIndent = -1;
+  while (i < lines.length) {
+    var ln = lines[i];
+    if (myIndent < 0) {
+      if (ln.indent <= parentIndent) { break; }
+      myIndent = ln.indent;
+    }
+    if (ln.indent < myIndent) { break; }
+    if (ln.indent > myIndent) { throw { gpyError: 'IndentationError: インデントがおかしいです: ' + ln.text }; }
+    var res = gpyParseStatement(lines, i, myIndent);
+    stmts.push(res.stmt);
+    i = res.next;
+  }
+  return { stmts: stmts, next: i };
+}
+function gpyBody(lines, i, indent, colonIdx, text) {
+  var inline = trimStr(text.substring(colonIdx + 1));
+  if (inline !== '') {
+    var fake = [{ indent: indent + 1, text: inline }];
+    var r = gpyParseStatement(fake, 0, indent + 1);
+    return { stmts: [r.stmt], next: i + 1 };
+  }
+  var b = gpyParseBlock(lines, i + 1, indent);
+  if (b.stmts.length === 0) { throw { gpyError: 'IndentationError: ブロックの中身がありません' }; }
+  return b;
+}
+function gpyParseIf(lines, i, indent) {
+  var branches = [], elseBody = null, cur = i;
+  while (true) {
+    var text = lines[cur].text, kwLen, isElse = false;
+    if (startsWith(text, 'if')) { kwLen = 2; }
+    else if (startsWith(text, 'elif')) { kwLen = 4; }
+    else if (/^else\s*:/.test(text)) { isElse = true; }
+    else { break; }
+    if (isElse) {
+      var b0 = gpyBody(lines, cur, indent, text.indexOf(':'), text);
+      elseBody = b0.stmts;
+      cur = b0.next;
+      break;
+    }
+    var ci = gpyHeaderColon(text, kwLen);
+    if (ci < 0) { throw { gpyError: 'SyntaxError: ":" が必要です: ' + text }; }
+    var cond = gpyParseExprStr(trimStr(text.substring(kwLen, ci)));
+    var b = gpyBody(lines, cur, indent, ci, text);
+    branches.push({ cond: cond, body: b.stmts });
+    cur = b.next;
+    if (cur < lines.length && lines[cur].indent === indent &&
+        (startsWith(lines[cur].text, 'elif') || /^else\s*:/.test(lines[cur].text))) { continue; }
+    break;
+  }
+  return { stmt: { k: 'if', branches: branches, elseBody: elseBody }, next: cur };
+}
+function gpyParseStatement(lines, i, indent) {
+  var text = lines[i].text, m;
+  if (startsWith(text, 'if ') || text === 'if') { return gpyParseIf(lines, i, indent); }
+  if (startsWith(text, 'elif') || /^else\s*:/.test(text)) {
+    throw { gpyError: 'SyntaxError: elif / else に対応する if がありません' };
+  }
+  if (startsWith(text, 'while ') || text === 'while') {
+    var cw = gpyHeaderColon(text, 5);
+    if (cw < 0) { throw { gpyError: 'SyntaxError: ":" が必要です: ' + text }; }
+    var condW = gpyParseExprStr(trimStr(text.substring(5, cw)));
+    var bw = gpyBody(lines, i, indent, cw, text);
+    return { stmt: { k: 'while', cond: condW, body: bw.stmts }, next: bw.next };
+  }
+  if (startsWith(text, 'for ') || text === 'for') {
+    m = text.match(/^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+/);
+    if (!m) { throw { gpyError: 'SyntaxError: for の書き方がおかしいです: ' + text }; }
+    var startIdx = m[0].length;
+    var cf = gpyHeaderColon(text, startIdx);
+    if (cf < 0) { throw { gpyError: 'SyntaxError: ":" が必要です: ' + text }; }
+    var iter = gpyParseExprStr(trimStr(text.substring(startIdx, cf)));
+    var bf = gpyBody(lines, i, indent, cf, text);
+    return { stmt: { k: 'for', varName: m[1], iter: iter, body: bf.stmts }, next: bf.next };
+  }
+  if (text === 'break') { return { stmt: { k: 'break' }, next: i + 1 }; }
+  if (text === 'continue') { return { stmt: { k: 'continue' }, next: i + 1 }; }
+  if (text === 'pass') { return { stmt: { k: 'pass' }, next: i + 1 }; }
+  m = text.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(\+=|-=|=)(?![=])\s*(.+)$/);
+  if (m) {
+    if (m[2] === '=') {
+      return { stmt: { k: 'assign', name: m[1], expr: gpyParseExprStr(m[3]) }, next: i + 1 };
+    }
+    return { stmt: { k: 'aug', name: m[1], op: m[2].charAt(0), expr: gpyParseExprStr(m[3]) }, next: i + 1 };
+  }
+  return { stmt: { k: 'expr', expr: gpyParseExprStr(text) }, next: i + 1 };
+}
+
+function gpyBinop(op, l, r) {
+  var i, s;
+  if (op === '+') {
+    if (typeof l === 'number' && typeof r === 'number') { return l + r; }
+    if (typeof l === 'string' && typeof r === 'string') { return l + r; }
+    if (l instanceof Array && r instanceof Array) { return l.concat(r); }
+    if (typeof l === 'string') {
+      throw { gpyError: 'TypeError: can only concatenate str (not "' + gpyTypeName(r) + '") to str' };
+    }
+    throw { gpyError: "TypeError: unsupported operand type(s) for +: '" + gpyTypeName(l) + "' and '" + gpyTypeName(r) + "'" };
+  }
+  if (op === '*') {
+    if (typeof l === 'number' && typeof r === 'number') { return l * r; }
+    if (typeof l === 'string' && typeof r === 'number') { s = ''; for (i = 0; i < r && s.length <= 100000; i++) { s += l; } return s; }
+    if (typeof l === 'number' && typeof r === 'string') { s = ''; for (i = 0; i < l && s.length <= 100000; i++) { s += r; } return s; }
+    throw { gpyError: "TypeError: unsupported operand type(s) for *: '" + gpyTypeName(l) + "' and '" + gpyTypeName(r) + "'" };
+  }
+  if (typeof l !== 'number' || typeof r !== 'number') {
+    throw { gpyError: "TypeError: unsupported operand type(s) for " + op + ": '" + gpyTypeName(l) + "' and '" + gpyTypeName(r) + "'" };
+  }
+  if (op === '-') { return l - r; }
+  if (op === '/') {
+    if (r === 0) { throw { gpyError: 'ZeroDivisionError: division by zero' }; }
+    return l / r;
+  }
+  if (op === '//') {
+    if (r === 0) { throw { gpyError: 'ZeroDivisionError: integer division or modulo by zero' }; }
+    return Math.floor(l / r);
+  }
+  if (op === '%') {
+    if (r === 0) { throw { gpyError: 'ZeroDivisionError: integer division or modulo by zero' }; }
+    return ((l % r) + r) % r;
+  }
+  if (op === '**') { return Math.pow(l, r); }
+  throw { gpyError: '内部エラー: 未知の演算子 ' + op };
+}
+function gpyCmp(op, l, r) {
+  if (op === '==') { return gpyEq(l, r); }
+  if (op === '!=') { return !gpyEq(l, r); }
+  var ok = (typeof l === 'number' && typeof r === 'number') || (typeof l === 'string' && typeof r === 'string');
+  if (!ok) {
+    throw { gpyError: "TypeError: '" + op + "' not supported between instances of '" + gpyTypeName(l) + "' and '" + gpyTypeName(r) + "'" };
+  }
+  if (op === '<') { return l < r; }
+  if (op === '<=') { return l <= r; }
+  if (op === '>') { return l > r; }
+  if (op === '>=') { return l >= r; }
+  return false;
+}
+function gpyCall(name, argNodes, env, out, state) {
+  var args = [], i;
+  for (i = 0; i < argNodes.length; i++) { args.push(gpyEval(argNodes[i], env, out, state)); }
+  if (name === 'print') {
+    var parts = [];
+    for (i = 0; i < args.length; i++) { parts.push(gpyStr(args[i])); }
+    out(parts.join(' '));
+    return null;
+  }
+  if (name === 'range') {
+    var start = 0, stop = 0, step = 1;
+    if (args.length === 1) { stop = args[0]; }
+    else if (args.length === 2) { start = args[0]; stop = args[1]; }
+    else if (args.length === 3) { start = args[0]; stop = args[1]; step = args[2]; }
+    else { throw { gpyError: 'TypeError: range は引数が 1〜3 個必要です' }; }
+    var vals = [start, stop, step];
+    for (i = 0; i < 3; i++) {
+      if (typeof vals[i] !== 'number' || vals[i] % 1 !== 0) {
+        throw { gpyError: "TypeError: '" + gpyTypeName(vals[i]) + "' object cannot be interpreted as an integer" };
+      }
+    }
+    if (step === 0) { throw { gpyError: 'ValueError: range() arg 3 must not be zero' }; }
+    var arr = [], v;
+    if (step > 0) { for (v = start; v < stop && arr.length < 1000000; v += step) { arr.push(v); } }
+    else { for (v = start; v > stop && arr.length < 1000000; v += step) { arr.push(v); } }
+    return arr;
+  }
+  if (name === 'len') {
+    if (args.length !== 1) { throw { gpyError: 'TypeError: len() は引数が 1 個必要です' }; }
+    if (typeof args[0] === 'string' || args[0] instanceof Array) { return args[0].length; }
+    throw { gpyError: "TypeError: object of type '" + gpyTypeName(args[0]) + "' has no len()" };
+  }
+  if (name === 'str') { return args.length ? gpyStr(args[0]) : ''; }
+  if (name === 'int') {
+    if (!args.length) { return 0; }
+    var x = args[0];
+    if (typeof x === 'boolean') { return x ? 1 : 0; }
+    if (typeof x === 'number') { return x < 0 ? Math.ceil(x) : Math.floor(x); }
+    if (typeof x === 'string') {
+      var t = trimStr(x);
+      if (!/^[+-]?[0-9]+$/.test(t)) {
+        throw { gpyError: "ValueError: invalid literal for int() with base 10: '" + x + "'" };
+      }
+      return parseInt(t, 10);
+    }
+    throw { gpyError: "TypeError: int() argument must be a string or a number, not '" + gpyTypeName(x) + "'" };
+  }
+  if (name === 'float') {
+    if (!args.length) { return 0; }
+    var f = args[0];
+    if (typeof f === 'number') { return f; }
+    if (typeof f === 'boolean') { return f ? 1 : 0; }
+    if (typeof f === 'string') {
+      var pf = parseFloat(trimStr(f));
+      if (isNaN(pf)) { throw { gpyError: "ValueError: could not convert string to float: '" + f + "'" }; }
+      return pf;
+    }
+    throw { gpyError: "TypeError: float() argument must be a string or a number, not '" + gpyTypeName(f) + "'" };
+  }
+  if (name === 'abs') {
+    if (args.length !== 1 || typeof args[0] !== 'number') { throw { gpyError: 'TypeError: abs() は数値の引数が 1 個必要です' }; }
+    return Math.abs(args[0]);
+  }
+  if (hasOwn(env.vars, name)) {
+    throw { gpyError: "TypeError: '" + gpyTypeName(env.vars[name]) + "' object is not callable" };
+  }
+  throw { gpyError: "NameError: name '" + name + "' is not defined" };
+}
+function gpyEval(node, env, out, state) {
+  var l, r;
+  switch (node.k) {
+    case 'lit': return node.v;
+    case 'name':
+      if (hasOwn(env.vars, node.v)) { return env.vars[node.v]; }
+      throw { gpyError: "NameError: name '" + node.v + "' is not defined" };
+    case 'call': return gpyCall(node.name, node.args, env, out, state);
+    case 'index':
+      var obj = gpyEval(node.obj, env, out, state);
+      var idx = gpyEval(node.idx, env, out, state);
+      if (typeof idx !== 'number') { throw { gpyError: 'TypeError: インデックスは数値で指定してください' }; }
+      if (typeof obj === 'string' || obj instanceof Array) {
+        var ii = idx < 0 ? obj.length + idx : idx;
+        if (ii < 0 || ii >= obj.length) {
+          throw { gpyError: 'IndexError: ' + (typeof obj === 'string' ? 'string' : 'list') + ' index out of range' };
+        }
+        return typeof obj === 'string' ? obj.charAt(ii) : obj[ii];
+      }
+      throw { gpyError: "TypeError: '" + gpyTypeName(obj) + "' object is not subscriptable" };
+    case 'neg':
+      var nv = gpyEval(node.e, env, out, state);
+      if (typeof nv !== 'number') { throw { gpyError: "TypeError: bad operand type for unary -: '" + gpyTypeName(nv) + "'" }; }
+      return -nv;
+    case 'not': return !gpyTruthy(gpyEval(node.e, env, out, state));
+    case 'and':
+      l = gpyEval(node.l, env, out, state);
+      return gpyTruthy(l) ? gpyEval(node.r, env, out, state) : l;
+    case 'or':
+      l = gpyEval(node.l, env, out, state);
+      return gpyTruthy(l) ? l : gpyEval(node.r, env, out, state);
+    case 'bin':
+      return gpyBinop(node.op, gpyEval(node.l, env, out, state), gpyEval(node.r, env, out, state));
+    case 'cmp':
+      return gpyCmp(node.op, gpyEval(node.l, env, out, state), gpyEval(node.r, env, out, state));
+  }
+  throw { gpyError: '内部エラー: 未知の式です' };
+}
+function gpyExecBlock(stmts, env, out, state) {
+  var i;
+  for (i = 0; i < stmts.length; i++) { gpyExecStmt(stmts[i], env, out, state); }
+}
+function gpyExecStmt(st, env, out, state) {
+  state.steps++;
+  if (state.steps > state.limit) {
+    throw { gpyError: 'RuntimeError: 実行ステップ数の上限を超えました（無限ループかもしれません）' };
+  }
+  var i, branch;
+  switch (st.k) {
+    case 'expr':
+      state.lastVal = gpyEval(st.expr, env, out, state);
+      state.lastWasExpr = true;
+      state.lastWasPrint = (st.expr.k === 'call' && st.expr.name === 'print');
+      return;
+    case 'assign':
+      env.vars[st.name] = gpyEval(st.expr, env, out, state);
+      return;
+    case 'aug':
+      if (!hasOwn(env.vars, st.name)) { throw { gpyError: "NameError: name '" + st.name + "' is not defined" }; }
+      env.vars[st.name] = gpyBinop(st.op, env.vars[st.name], gpyEval(st.expr, env, out, state));
+      return;
+    case 'if':
+      for (i = 0; i < st.branches.length; i++) {
+        branch = st.branches[i];
+        if (gpyTruthy(gpyEval(branch.cond, env, out, state))) {
+          gpyExecBlock(branch.body, env, out, state);
+          return;
+        }
+      }
+      if (st.elseBody) { gpyExecBlock(st.elseBody, env, out, state); }
+      return;
+    case 'while':
+      while (gpyTruthy(gpyEval(st.cond, env, out, state))) {
+        try { gpyExecBlock(st.body, env, out, state); }
+        catch (e) {
+          if (e && e.brk) { break; }
+          if (e && e.cont) { continue; }
+          throw e;
+        }
+        state.steps++;
+        if (state.steps > state.limit) {
+          throw { gpyError: 'RuntimeError: 実行ステップ数の上限を超えました（無限ループかもしれません）' };
+        }
+      }
+      return;
+    case 'for':
+      var it = gpyEval(st.iter, env, out, state), arr, idx;
+      if (typeof it === 'string') {
+        arr = [];
+        for (idx = 0; idx < it.length; idx++) { arr.push(it.charAt(idx)); }
+      } else if (it instanceof Array) { arr = it; }
+      else { throw { gpyError: "TypeError: '" + gpyTypeName(it) + "' object is not iterable" }; }
+      for (idx = 0; idx < arr.length; idx++) {
+        env.vars[st.varName] = arr[idx];
+        try { gpyExecBlock(st.body, env, out, state); }
+        catch (e2) {
+          if (e2 && e2.brk) { break; }
+          if (e2 && e2.cont) { continue; }
+          throw e2;
+        }
+      }
+      return;
+    case 'break': throw { brk: 1 };
+    case 'continue': throw { cont: 1 };
+    case 'pass': return;
+  }
+}
+function runGpySource(src, out, env) {
+  env = env || { vars: {} };
+  var state = { steps: 0, limit: 200000, lastVal: null, lastWasExpr: false, lastWasPrint: false };
+  try {
+    var stmts = gpyParse(src);
+    gpyExecBlock(stmts, env, out, state);
+    return { ok: true, env: env, state: state };
+  } catch (e) {
+    if (e && e.gpyError) { out(e.gpyError); return { ok: false, env: env, state: state }; }
+    if (e && (e.brk || e.cont)) {
+      out('SyntaxError: ループの外で break / continue は使えません');
+      return { ok: false, env: env, state: state };
+    }
+    out('Error: ' + (e && e.message ? e.message : e));
+    return { ok: false, env: env, state: state };
+  }
+}
+
+/* ================= Glang（ユーザー自作言語・v1） ================= */
+/* コメント: # で囲まれた文字はコードに影響しない（複数行可） */
+function glangStripComments(src) {
+  var out = '', i = 0, n = src.length;
+  while (i < n) {
+    var c = src.charAt(i);
+    if (c === '#') {
+      var j = src.indexOf('#', i + 1);
+      if (j < 0) { break; } /* 閉じる # がなければ残り全部がコメント */
+      i = j + 1;
+    } else { out += c; i++; }
+  }
+  return out;
+}
+function glangUnescape(s) {
+  var out = '', i = 0;
+  while (i < s.length) {
+    var c = s.charAt(i);
+    if (c === '\\' && i + 1 < s.length) {
+      var e = s.charAt(i + 1);
+      if (e === 'n') { out += '\n'; }
+      else if (e === 't') { out += '\t'; }
+      else if (e === '\\') { out += '\\'; }
+      else if (e === '"') { out += '"'; }
+      else if (e === "'") { out += "'"; }
+      else { out += e; }
+      i += 2;
+    } else { out += c; i++; }
+  }
+  return out;
+}
+/* 文のマッチャ一覧。文法を増やすときはここに足す。 */
+var GLANG_MATCHERS = [
+  function (text) {
+    var m = text.match(/^print\s*"((?:[^"\\]|\\.)*)"$/);
+    if (m) { return { kind: 'print', value: glangUnescape(m[1]) }; }
+    m = text.match(/^print\s*'((?:[^'\\]|\\.)*)'$/);
+    if (m) { return { kind: 'print', value: glangUnescape(m[1]) }; }
+    return null;
+  }
+];
+function glangParseLine(text) {
+  var i;
+  for (i = 0; i < GLANG_MATCHERS.length; i++) {
+    var st = GLANG_MATCHERS[i](text);
+    if (st) { return st; }
+  }
+  throw { glangError: '未対応の文です: ' + text };
+}
+function runGlangSource(src, out) {
+  var clean = glangStripComments(src);
+  var lines = clean.split('\n'), i;
+  for (i = 0; i < lines.length; i++) {
+    var t = trimStr(lines[i]);
+    if (t === '') { continue; }
+    try {
+      var st = glangParseLine(t);
+      if (st.kind === 'print') { out(st.value); }
+    } catch (e) {
+      if (e && e.glangError) { out('Glang エラー: ' + e.glangError); return false; }
+      throw e;
+    }
+  }
+  return true;
+}
+
+/* ================= ターミナル本体 ================= */
+var screenEl = null, promptEl = null, inputEl = null;
+var fileAreaEl = null, fileTextEl = null, fileHintEl = null;
+var mode = 'shell'; /* 'shell' | 'gpy' | 'glang' */
+var imported = { Gpy: false, Glang: false }; /* セッション限り（保存しない） */
+var gpyEnv = null;
+var replBuffer = null;
+var pendingFile = null; /* { name, comps } */
+var history = [], historyIdx = -1;
+
+function scrollBottom() {
+  if (window.scrollTo) { window.scrollTo(0, document.body.scrollHeight); }
+}
+function printOut(text) {
+  if (!screenEl) { return; }
+  var d = document.createElement('div');
+  d.appendChild(document.createTextNode(String(text)));
+  screenEl.appendChild(d);
+  scrollBottom();
+}
+function printCmd(text) {
+  if (!screenEl) { return; }
+  var d = document.createElement('div');
+  d.className = 'cmd';
+  d.appendChild(document.createTextNode(String(text)));
+  screenEl.appendChild(d);
+  scrollBottom();
+}
+function currentPrompt() {
+  if (mode === 'gpy') { return replBuffer ? '... ' : '>>> '; }
+  if (mode === 'glang') { return 'glang> '; }
+  return 'gumi:' + pathStr(cwd) + '$ ';
+}
+function updatePrompt() {
+  if (promptEl) { promptEl.textContent = currentPrompt(); }
+}
+
+function doImport(name) {
+  if (imported[name]) {
+    printOut(name + ' はすでに読み込まれています');
+    return;
+  }
+  imported[name] = true;
+  if (name === 'Gpy') {
+    printOut('Gpy を読み込みました。Python が使えます（ページを閉じるまで）。');
+  } else {
+    printOut('Glang を読み込みました。Glang が使えます（ページを閉じるまで）。');
+  }
+}
+
+/* ---- New.File 入力モード ---- */
+function startNewFile(nameRaw) {
+  var name = trimStr(nameRaw);
+  if (name === '') { printOut('使い方: New.File=<ファイル名>'); return; }
+  var comps = fsResolve(name);
+  if (comps.length === 0) { printOut('New.File: ファイル名がおかしいです: ' + name); return; }
+  var parent = fsParent(comps);
+  if (!parent || parent.type !== 'dir') {
+    printOut('New.File: 保存先のフォルダがありません: ' + name);
+    return;
+  }
+  pendingFile = { name: name, comps: comps };
+  fileHintEl.textContent = name + ' を入力中です。\n入力が終わったら、改行して /exit/// と入力し、改行してください（保存して閉じます）。';
+  fileTextEl.value = '';
+  fileAreaEl.style.display = 'block';
+  fileTextEl.focus();
+  scrollBottom();
+}
+function finishNewFile(content) {
+  if (!pendingFile) { return; }
+  var parent = fsParent(pendingFile.comps);
+  parent.children[pendingFile.comps[pendingFile.comps.length - 1]] = { type: 'file', content: content };
+  fsSave();
+  printOut('保存しました: ' + pendingFile.name + '（' + content.length + ' 文字）');
+  pendingFile = null;
+  fileAreaEl.style.display = 'none';
+  if (inputEl) { inputEl.focus(); }
+}
+function checkFileText() {
+  if (!pendingFile) { return; }
+  var v = fileTextEl.value;
+  var lines = v.split('\n'), i;
+  for (i = 0; i < lines.length - 1; i++) {
+    if (lines[i] === '/exit///') {
+      var content = lines.slice(0, i).join('\n');
+      if (content !== '') { content += '\n'; }
+      finishNewFile(content);
+      return;
+    }
+  }
+}
+function saveFileFromButton() {
+  if (!pendingFile) { return; }
+  var v = fileTextEl.value;
+  var lines = v.split('\n');
+  if (lines.length > 0 && lines[lines.length - 1] === '/exit///') {
+    lines = lines.slice(0, lines.length - 1);
+    v = lines.join('\n');
+    if (v !== '') { v += '\n'; }
+  }
+  finishNewFile(v);
+}
+
+/* ---- run コマンド ---- */
+function runFile(name) {
+  var comps = fsResolve(name);
+  var node = fsNode(comps);
+  if (!node) { printOut('run: ファイルがありません: ' + name); return; }
+  if (node.type === 'dir') { printOut('run: フォルダは実行できません: ' + name); return; }
+  var lower = name.toLowerCase();
+  if (endsWith(lower, '.py')) {
+    if (!imported.Gpy) { printOut('まず import Gpy してください'); return; }
+    runGpySource(node.content, printOut, { vars: {} });
+    return;
+  }
+  if (endsWith(lower, '.glang') || endsWith(lower, '.g')) {
+    if (!imported.Glang) { printOut('まず import Glang してください'); return; }
+    runGlangSource(node.content, printOut);
+    return;
+  }
+  printOut('run: 実行できないファイルです: ' + name);
+}
+
+/* ---- シェル ---- */
+var HELP_TEXT =
+  'コマンド一覧:\n' +
+  '  help            このヘルプ\n' +
+  '  ls [フォルダ]   中身を見る\n' +
+  '  cd <フォルダ>   移動する（cd .. で上へ、cd で / へ）\n' +
+  '  pwd             今いるフォルダ\n' +
+  '  echo <文字>     文字を表示\n' +
+  '  cat <ファイル>  ファイルの中身を見る\n' +
+  '  mkdir <名前>    フォルダを作る\n' +
+  '  rm <ファイル>   消す\n' +
+  '  clear           画面を消す\n' +
+  '  date            日時\n' +
+  '  whoami          ユーザー名\n' +
+  '  version         バージョン\n' +
+  '  New.File=<名前> ファイルを作る（終わるときは /exit/// と入力して改行）\n' +
+  '  import Gpy      Python を読み込む（inport Gpy でも可）\n' +
+  '  import Glang    Glang を読み込む（inport Glang でも可）\n' +
+  '  Gpy             Python 対話モード（exit で戻る）\n' +
+  '  Glang           Glang 対話モード（exit で戻る）\n' +
+  '  run <ファイル>  .py / .glang / .g ファイルを実行';
+
+function processShell(line) {
+  var t = trimStr(line);
+  if (t === '') { return; }
+  if (startsWith(t, 'New.File=')) { startNewFile(t.substring(9)); return; }
+  var mi = t.match(/^(import|inport)\s+(\S+)$/i);
+  if (mi) {
+    var mod = mi[2].toLowerCase();
+    if (mod === 'gpy') { doImport('Gpy'); }
+    else if (mod === 'glang') { doImport('Glang'); }
+    else { printOut('モジュールが見つかりません: ' + mi[2]); }
+    return;
+  }
+  if (/^gpy$/i.test(t)) {
+    if (!imported.Gpy) { printOut('Gpy はまだ読み込まれていません。まず import Gpy してください'); return; }
+    mode = 'gpy';
+    if (!gpyEnv) { gpyEnv = { vars: {} }; }
+    printOut('Gpy 対話モードです。exit でシェルに戻ります。');
+    updatePrompt();
+    return;
+  }
+  if (/^glang$/i.test(t)) {
+    if (!imported.Glang) { printOut('Glang はまだ読み込まれていません。まず import Glang してください'); return; }
+    mode = 'glang';
+    printOut('Glang 対話モードです。exit でシェルに戻ります。');
+    updatePrompt();
+    return;
+  }
+  var args = shellSplit(t);
+  var cmd = args[0];
+  var target, node, comps, parent, names, i;
+  switch (cmd) {
+    case 'help': printOut(HELP_TEXT); return;
+    case 'version': printOut('gumiterminal 1.0 / Gpy 1.0 / Glang 1.0'); return;
+    case 'whoami': printOut('gumi'); return;
+    case 'date': printOut(new Date().toString()); return;
+    case 'clear': screenEl.innerHTML = ''; return;
+    case 'pwd': printOut(pathStr(cwd)); return;
+    case 'echo': printOut(args.slice(1).join(' ')); return;
+    case 'ls':
+      comps = fsResolve(args.length > 1 ? args[1] : null);
+      node = fsNode(comps);
+      if (!node) { printOut('ls: そのようなフォルダはありません: ' + (args[1] || '')); return; }
+      if (node.type !== 'dir') { printOut(args[1]); return; }
+      names = [];
+      for (var k in node.children) { if (hasOwn(node.children, k)) { names.push(k); } }
+      names.sort();
+      if (names.length === 0) { printOut('（ファイルがありません）'); return; }
+      for (i = 0; i < names.length; i++) {
+        var child = node.children[names[i]];
+        printOut(names[i] + (child.type === 'dir' ? '/' : ''));
+      }
+      return;
+    case 'cd':
+      if (args.length < 2) { cwd = []; updatePrompt(); return; }
+      comps = fsResolve(args[1]);
+      node = fsNode(comps);
+      if (!node) { printOut('cd: そのようなフォルダはありません: ' + args[1]); return; }
+      if (node.type !== 'dir') { printOut('cd: フォルダではありません: ' + args[1]); return; }
+      cwd = comps;
+      updatePrompt();
+      return;
+    case 'cat':
+      if (args.length < 2) { printOut('使い方: cat <ファイル>'); return; }
+      node = fsNode(fsResolve(args[1]));
+      if (!node) { printOut('cat: ファイルがありません: ' + args[1]); return; }
+      if (node.type === 'dir') { printOut('cat: フォルダです: ' + args[1]); return; }
+      printOut(node.content);
+      return;
+    case 'mkdir':
+      if (args.length < 2) { printOut('使い方: mkdir <名前>'); return; }
+      comps = fsResolve(args[1]);
+      if (comps.length === 0) { printOut('mkdir: 名前がおかしいです'); return; }
+      if (fsNode(comps)) { printOut('mkdir: もうあります: ' + args[1]); return; }
+      parent = fsParent(comps);
+      if (!parent || parent.type !== 'dir') { printOut('mkdir: 保存先のフォルダがありません: ' + args[1]); return; }
+      parent.children[comps[comps.length - 1]] = { type: 'dir', children: {} };
+      fsSave();
+      return;
+    case 'rm':
+      if (args.length < 2) { printOut('使い方: rm <ファイル>'); return; }
+      comps = fsResolve(args[1]);
+      if (comps.length === 0) { printOut('rm: / は消せません'); return; }
+      node = fsNode(comps);
+      if (!node) { printOut('rm: ありません: ' + args[1]); return; }
+      if (node.type === 'dir') {
+        var empty = true;
+        for (var k2 in node.children) { if (hasOwn(node.children, k2)) { empty = false; } }
+        if (!empty) { printOut('rm: フォルダが空ではありません: ' + args[1]); return; }
+      }
+      parent = fsParent(comps);
+      delete parent.children[comps[comps.length - 1]];
+      fsSave();
+      if (!fsNode(cwd)) { cwd = []; updatePrompt(); }
+      return;
+    case 'run':
+      if (args.length < 2) { printOut('使い方: run <ファイル>'); return; }
+      runFile(args[1]);
+      return;
+    case 'exit':
+      printOut('終了するにはブラウザのタブ（ページ）を閉じてください。');
+      return;
+    default:
+      printOut(cmd + ': command not found');
+      return;
+  }
+}
+
+/* ---- 対話モード ---- */
+function echoReplResult(r) {
+  if (r && r.state && r.state.lastWasExpr && !r.state.lastWasPrint &&
+      r.state.lastVal !== null && typeof r.state.lastVal !== 'undefined') {
+    printOut(gpyStr(r.state.lastVal));
+  }
+}
+function processGpyLine(line) {
+  var t = trimStr(line);
+  if (replBuffer) {
+    if (t === '') {
+      var src = replBuffer.join('\n');
+      replBuffer = null;
+      updatePrompt();
+      echoReplResult(runGpySource(src, printOut, gpyEnv));
+    } else {
+      replBuffer.push(line);
+    }
+    return;
+  }
+  if (t === 'exit' || t === 'exit()' || t === 'quit') {
+    mode = 'shell';
+    printOut('Gpy 対話モードを終了しました。');
+    updatePrompt();
+    return;
+  }
+  if (t === '') { return; }
+  if (/^(if|while|for)\b/.test(t) && /:\s*$/.test(t)) {
+    replBuffer = [line];
+    updatePrompt();
+    return;
+  }
+  echoReplResult(runGpySource(line, printOut, gpyEnv));
+}
+function processGlangLine(line) {
+  var t = trimStr(line);
+  if (t === 'exit') {
+    mode = 'shell';
+    printOut('Glang 対話モードを終了しました。');
+    updatePrompt();
+    return;
+  }
+  if (t === '') { return; }
+  runGlangSource(line, printOut);
+}
+function processLine(line) {
+  if (mode === 'gpy') { processGpyLine(line); return; }
+  if (mode === 'glang') { processGlangLine(line); return; }
+  processShell(line);
+}
+
+/* ---- 初期化 ---- */
+function parseQuery() {
+  var q = {}, s = window.location ? (window.location.search || '') : '';
+  if (s.charAt(0) === '?') { s = s.substring(1); }
+  var parts = s.split('&'), i;
+  for (i = 0; i < parts.length; i++) {
+    if (!parts[i]) { continue; }
+    var kv = parts[i].split('=');
+    var key = kv[0], val = kv.length > 1 ? decodeURIComponent(kv[1]) : '';
+    q[key] = val;
+  }
+  return q;
+}
+function init() {
+  screenEl = document.getElementById('screen');
+  promptEl = document.getElementById('prompt');
+  inputEl = document.getElementById('cmd');
+  fileAreaEl = document.getElementById('filearea');
+  fileTextEl = document.getElementById('filetext');
+  fileHintEl = document.getElementById('filehint');
+  fsLoad();
+  printOut('gumiterminal 1.0');
+  printOut('help と入力するとコマンド一覧が出ます。');
+  var q = parseQuery();
+  if (q['import']) {
+    var mods = q['import'].split(','), i;
+    for (i = 0; i < mods.length; i++) {
+      var mm = trimStr(mods[i]).toLowerCase();
+      if (mm === 'gpy') { doImport('Gpy'); }
+      else if (mm === 'glang') { doImport('Glang'); }
+    }
+  }
+  updatePrompt();
+  inputEl.addEventListener('keydown', function (ev) {
+    var code = ev.keyCode || ev.which;
+    if (code === 13) {
+      var line = inputEl.value;
+      printCmd(currentPrompt() + line);
+      inputEl.value = '';
+      if (trimStr(line) !== '') { history.push(line); }
+      historyIdx = history.length;
+      processLine(line);
+      updatePrompt();
+      if (ev.preventDefault) { ev.preventDefault(); }
+    } else if (code === 38) { /* ↑ */
+      if (historyIdx > 0) { historyIdx--; inputEl.value = history[historyIdx] || ''; }
+      if (ev.preventDefault) { ev.preventDefault(); }
+    } else if (code === 40) { /* ↓ */
+      if (historyIdx < history.length) {
+        historyIdx++;
+        inputEl.value = historyIdx < history.length ? history[historyIdx] : '';
+      }
+      if (ev.preventDefault) { ev.preventDefault(); }
+    }
+  }, false);
+  fileTextEl.addEventListener('keyup', checkFileText, false);
+  fileTextEl.addEventListener('input', checkFileText, false);
+  document.getElementById('filesave').addEventListener('click', saveFileFromButton, false);
+  document.addEventListener('click', function () {
+    if (pendingFile) { fileTextEl.focus(); }
+    else if (inputEl) { inputEl.focus(); }
+  }, false);
+  inputEl.focus();
+}
+if (window.addEventListener) { window.addEventListener('load', init, false); }
+
+/* テスト・連携用フック */
+window.GUMI = {
+  version: '1.0',
+  runGpy: function (src, out) { return runGpySource(src, out || function () { }, { vars: {} }); },
+  runGlang: function (src, out) { return runGlangSource(src, out || function () { }); }
+};
+
+})();
+</script>
+</body>
+</html>

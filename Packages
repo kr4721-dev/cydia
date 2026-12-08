@@ -10,3 +10,42 @@ Filename: debs/dev.kr4721.flickie-webclip_1.0_iphoneos-arm.deb
 Size: 2458
 MD5sum: 57ea734a80b5ce99e6b78e76ecff7623
 SHA256: 3501b1e6adf5ad4772a29e4449f70c1b4e33761507d1c78874c9b6161f8a4848
+
+Package: dev.kr4721.gumiterminal
+Name: gumiterminal
+Version: 1.0
+Architecture: iphoneos-arm
+Maintainer: たちつてと <kr4721-dev@users.noreply.github.com>
+Author: たちつてと
+Section: Utilities
+Description: Adds a "gumiterminal" shortcut to your home screen. Opens the gumiterminal web terminal in Safari when tapped: a small terminal with a virtual file system, the New.File editor, and the Gpy (Python) and Glang DSLs.
+Filename: debs/dev.kr4721.gumiterminal_1.0_iphoneos-arm.deb
+Size: 2020
+MD5sum: 485f7d48db02979b672ce59d389031d2
+SHA256: 48ae4ee4f94d799bdbf749686d98013112b4ea114ba3162a1024325bb8f539f0
+
+Package: dev.kr4721.gpy
+Name: Gpy
+Version: 1.0
+Architecture: iphoneos-arm
+Maintainer: たちつてと <kr4721-dev@users.noreply.github.com>
+Author: たちつてと
+Section: Utilities
+Description: Adds a "Gpy" shortcut to your home screen. Opens gumiterminal with Gpy (a Python subset) already imported, ready to write and run Python.
+Filename: debs/dev.kr4721.gpy_1.0_iphoneos-arm.deb
+Size: 2956
+MD5sum: 72c62603b78c680b9b7703a146cc5abe
+SHA256: 063724353021b570074a4704541ee3b5378ef5af2337e0a5fb4591f55691f868
+
+Package: dev.kr4721.glang
+Name: Glang
+Version: 1.0
+Architecture: iphoneos-arm
+Maintainer: たちつてと <kr4721-dev@users.noreply.github.com>
+Author: たちつてと
+Section: Utilities
+Description: Adds a "Glang" shortcut to your home screen. Opens gumiterminal with the Glang language already imported, ready to use.
+Filename: debs/dev.kr4721.glang_1.0_iphoneos-arm.deb
+Size: 2256
+MD5sum: 123d7209c8a13b56dc37eda8eaeb562d
+SHA256: 4b50941c430b2835e96c49ec588af5a097a7102daa59a28f217cea481d2a614a
